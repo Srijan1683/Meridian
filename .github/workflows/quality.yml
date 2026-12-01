@@ -51,7 +51,9 @@ jobs:
             xargs -0 yamllint -d '{extends: default, rules: {document-start: disable, line-length: disable, truthy: disable}}'
 
       - name: Validate GitHub Actions workflow syntax
-        uses: rhysd/actionlint@v1
+        uses: docker://rhysd/actionlint:1.7.12
+        with:
+          args: -color
 
       - name: Install Render CLI
         run: |
