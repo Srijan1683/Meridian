@@ -63,7 +63,8 @@ jobs:
       - name: Validate Render Blueprint
         env:
           RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
-        run: render blueprints validate render.yaml
+          RENDER_WORKSPACE_ID: ${{ secrets.RENDER_WORKSPACE_ID }}
+        run: render blueprints validate render.yaml --workspace "$RENDER_WORKSPACE_ID"
 
   backend:
     name: backend
