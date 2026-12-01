@@ -4,21 +4,135 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: quality-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  lint-and-test:
+  changes:
+    name: Detect changed areas
+    runs-on: ubuntu-latest
+    outputs:
+      backend: ${{ steps.filter.outputs.backend }}
+      frontend: ${{ steps.filter.outputs.frontend }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: filter
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            backend:
+              - "app/**"
+              - "tests/**"
+              - "scripts/**"
+              - "pyproject.toml"
+              - "requirements*.txt"
+              - "docker-compose.yml"
+              - ".github/workflows/quality.yml"
+            frontend:
+              - "frontend/**"
+              - ".github/workflows/quality.yml"
+
+  config:
+    name: Config
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate repository YAML
+        run: |
+          python -m pip install --disable-pip-version-check yamllint
+          find . -path "./.git" -prune -o -type f \( -name "*.yml" -o -name "*.yaml" \) -print0 |
+            xargs -0 yamllint -d '{extends: default, rules: {document-start: disable, line-length: disable, truthy: disable}}'
+
+      - name: Validate GitHub Actions workflow syntax
+        uses: rhysd/actionlint@v1
+
+      - name: Install Render CLI
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/render-oss/cli/refs/heads/main/bin/install.sh | sh
+          echo "$HOME/.local/bin:$HOME/.render/bin" >> "$GITHUB_PATH"
+
+      - name: Validate Render Blueprint
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+        run: render blueprints validate render.yaml
+
+  backend:
+    name: backend
+    needs: changes
+    if: needs.changes.outputs.backend == 'true'
     runs-on: ubuntu-latest
 
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: meridian
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options:
+          --health-cmd "pg_isready -U postgres -d meridian"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/meridian
+      OPENAI_API_KEY: test-openai-key
+      TAVILY_API_KEY: test-tavily-key
+      CHROMA_API_KEY: ""
+      CHROMA_TENANT: ""
+      CHROMA_DATABASE: ""
+      PYTEST_ADDOPTS: --allow-hosts=127.0.0.1,::1,localhost
+
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
+      - name: Restore pip cache
+        id: pip-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-${{ hashFiles('requirements.txt', 'requirements-dev.txt') }}
+          restore-keys: |
+            pip-${{ runner.os }}-
+
       - name: Install dependencies
-        run: pip install -r requirements.txt -r requirements-dev.txt
+        id: pip-install
+        run: |
+          start=$(date +%s)
+          pip install -r requirements.txt -r requirements-dev.txt
+          echo "seconds=$(( $(date +%s) - start ))" >> "$GITHUB_OUTPUT"
+
+      - name: Record pip-cache result
+        if: always()
+        run: |
+          {
+            echo "## Backend dependency cache"
+            echo "- pip cache: ${{ steps.pip-cache.outputs.cache-hit == 'true' && 'hit' || 'miss' }}"
+            echo "- dependency install: ${{ steps.pip-install.outputs.seconds }} seconds"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Record CI start
+        run: |
+          echo "BACKEND_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+          echo "Backend started: $(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Initialise temporary database
+        run: python scripts/init_db.py
 
       - name: Lint
         run: ruff check .
@@ -28,9 +142,55 @@ jobs:
 
       - name: Test
         run: pytest -q
-        env:
-          OPENAI_API_KEY: test-openai-key
-          TAVILY_API_KEY: test-tavily-key
-          CHROMA_API_KEY: ""
-          CHROMA_TENANT: ""
-          CHROMA_DATABASE: ""
+
+      - name: Record CI finish
+        if: always()
+        run: |
+          end_epoch=$(date +%s)
+          echo "Backend finished: $(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_STEP_SUMMARY"
+          echo "Backend elapsed: $((end_epoch - BACKEND_START_EPOCH)) seconds" >> "$GITHUB_STEP_SUMMARY"
+
+  frontend:
+    name: frontend
+    needs: changes
+    if: needs.changes.outputs.frontend == 'true'
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: frontend
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Restore npm cache
+        id: npm-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ hashFiles('frontend/package-lock.json') }}
+          restore-keys: |
+            npm-${{ runner.os }}-
+
+      - name: Install dependencies
+        id: npm-install
+        run: |
+          start=$(date +%s)
+          npm ci
+          echo "seconds=$(( $(date +%s) - start ))" >> "$GITHUB_OUTPUT"
+
+      - name: Record npm-cache result
+        if: always()
+        run: |
+          {
+            echo "## Frontend dependency cache"
+            echo "- npm cache: ${{ steps.npm-cache.outputs.cache-hit == 'true' && 'hit' || 'miss' }}"
+            echo "- dependency install: ${{ steps.npm-install.outputs.seconds }} seconds"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - run: npm run lint
+      - run: npm run build

@@ -5,6 +5,10 @@ import pytest
 
 from app.models.research import TokenBudget
 from app.models.sources import SearchResponse, SearchResult, SourceType
+from app.agents import tools as agent_tools
+from app.db import chromadb as chromadb_db
+from app.memory import embeddings, summarizer
+from app.search import tavily
 from app.services import research_service
 
 
@@ -227,3 +231,61 @@ def patch_research(monkeypatch, research_state):
     )
 
     return research_state
+
+
+@pytest.fixture(autouse=True)
+def forbid_unmocked_external_calls(monkeypatch):
+    async def unexpected_async_call(*args, **kwargs):
+        raise AssertionError("A test attempted an unmocked external API call.")
+
+    def unexpected_sync_call(*args, **kwargs):
+        raise AssertionError("A test attempted an unmocked Chroma client call.")
+
+    # Existing OpenAI guards
+    monkeypatch.setattr(
+        research_service.client.chat.completions,
+        "create",
+        unexpected_async_call,
+    )
+    monkeypatch.setattr(
+        embeddings.client.embeddings,
+        "create",
+        unexpected_async_call,
+    )
+    monkeypatch.setattr(
+        summarizer.client.chat.completions,
+        "create",
+        unexpected_async_call,
+    )
+
+    # Tavily: guard both the original module and the imported alias.
+    monkeypatch.setattr(tavily, "search_web", unexpected_async_call)
+    monkeypatch.setattr(research_service, "search_web", unexpected_async_call)
+    monkeypatch.setattr(agent_tools, "search_web", unexpected_async_call)
+
+    # Chroma: no real local or cloud client may be created in tests.
+    monkeypatch.setattr(
+        chromadb_db,
+        "get_chroma_client",
+        unexpected_sync_call,
+    )
+
+
+@pytest.fixture
+def fake_chroma(monkeypatch):
+    class FakeCollection:
+        def add(self, **kwargs):
+            return None
+
+        def query(self, **kwargs):
+            return {"ids": [[]], "documents": [[]], "metadatas": [[]]}
+
+    class FakeChromaClient:
+        def get_or_create_collection(self, name, **kwargs):
+            return FakeCollection()
+
+    monkeypatch.setattr(
+        chromadb_db,
+        "get_chroma_client",
+        lambda: FakeChromaClient(),
+    )
