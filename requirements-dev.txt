@@ -1,5 +1,7 @@
 ruff
 pytest
 pytest-asyncio
+pytest-socket
 httpx
 respx
+yamllint
